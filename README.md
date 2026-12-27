@@ -1,9 +1,498 @@
 # 【Sing-box 全家桶】
 
+<!-- ddww10077-enhance:start -->
+> **本段是 ddww10077 fork 的增强说明与保姆级教程；下方原文是上游 [fscarmen/sing-box](https://github.com/fscarmen/sing-box) 的完整 README，两者冲突时以本段为准。**
+
+## 0.本仓库增强说明（ddww10077 fork 版）
+
+本仓库是 [fscarmen/sing-box](https://github.com/fscarmen/sing-box) 的 fork：原版功能、菜单、交互一概不变，只针对「国内 VPS 直连 GitHub / Cloudflare 不稳」的几个常见翻车点做了一版**环境自适应**改造。补丁打在 `sing-box.sh` 上（脚本见 [`tools/patch_singbox.py`](tools/patch_singbox.py)、[`tools/patch_shortcut_url.py`](tools/patch_shortcut_url.py)，由 GitHub Actions 自动执行并提交回来；`opt_status.json` 是最近一次打补丁的结果记录）。
+
+| # | 原版的坑 | 本仓库的改法 |
+| --- | --- | --- |
+| 1 | REALITY 伪装域名（SNI）写死 `addons.mozilla.org`，国内机连不上它，REALITY 握手永远失败 | 安装时自动探测：按 `addons.mozilla.org` → `www.apple.com` → `www.taobao.com` → `www.qq.com` → `www.microsoft.com` 顺序，选第一个能完成 **TLS1.3 + X25519** 握手的域名；全失败兜底 `www.taobao.com`。海外机通常选中 `addons.mozilla.org`，国内机通常选中 `www.apple.com` 或 `www.taobao.com`。可在 config.conf 写 `REALITY_SNI='域名'` 手动指定 |
+| 2 | TUN 模式里 `geosite-openai` 用 remote 规则集，sing-box 启动时去 GitHub 拉 `.srs` 拉不到就 FATAL，服务无限崩溃重启 | 安装时就把 `geosite-openai.srs` 下载到 `/etc/sing-box/geosite-openai.srs`（校验文件头 `SRS`），配置里改成 `"type":"local"` 的本地规则集；下载失败或系统没 TUN 就直接不用这个规则集，绝不再拖垮主进程 |
+| 3 | 版本探测 wget `--timeout=3`，网络稍慢就误判失败 | 三处版本探测超时放宽到 15 秒 |
+| 4 | 每次 `sb -d` / `-N` / `-S` / `-A` / `-V` 之前都要先跑一遍 `check_cdn` 探测（直连 raw.githubusercontent.com 与 cloudflared releases），断网或被墙就卡在那 | 这些管理类命令直接跳过 CDN 探测（安装流程不受影响） |
+| 5 | 挂着 `http_proxy/https_proxy/all_proxy` 安装时，自动探测到的"服务器 IP"其实是代理出口 IP，静默写进节点 → 节点全废 | 检测到代理环境变量、而你却没有显式指定 `SERVER_IP` 时直接报错，提示去 config.conf 填真实公网 IP |
+| 6 | 装完后的 `sb` 快捷命令（`/etc/sing-box/sb.sh`）拉的是上游 fscarmen 的脚本 | `sb` 改为拉本仓库 main 的 `sing-box.sh`（同样带以上优化） |
+
+> 注意第 6 条：`sb` 每次运行都要去 GitHub raw 拉一次脚本。国内机如果 raw 不通，`sb` 本身也要在代理/隧道环境下才能用（见 0.3 节最后的「本地脚本法」）。
+
+## 0.1 安装脚本（ddww10077 版）
+
+**① 交互式安装（推荐对照 0.2 / 0.3 教程一步步来）**
+
+```
+bash <(wget -qO- https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh)
+```
+
+**② 配合配置文件一键非交互安装**
+
+先下载配置文件（模板里每项都有中英文注释）：
+
+```
+wget -O config.conf https://raw.githubusercontent.com/ddww10077/sing-box/main/config.conf
+```
+
+用 `vim config.conf`（或 `nano config.conf`）按注释填好——新手至少把 `SERVER_IP` 看一眼——再执行：
+
+```
+bash <(wget -qO- https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh) -f config.conf
+```
+
+**③ 原版极速安装（不提问，直接装全部 13 个协议 + 订阅，不推荐新手）**
+
+中文版：
+
+```
+bash <(wget -qO- https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh) -l
+```
+
+英文版把 `-l` 换成 `-k`。另外 `-c` = 强制中文界面（配合交互安装，跳过语言选择）。
+
+**装好之后**，脚本会生成 `sb` 命令，之后任何操作都可以敲 `sb` 进菜单：`sb -n` 看节点、`sb -d` 改配置、`sb -r` 增删协议、`sb -u` 卸载。
+
+### 安装前准备（国内/国外通用）
+
+1. **系统**：Debian 11/12、Ubuntu 20.04/22.04/24.04 这类 LTS 最稳（脚本还支持 CentOS / Alpine / Armbian / Fedora / Arch）。建议用干净的系统，别和其他代理脚本混装。
+2. **root 登录**：不是 root 先 `sudo -i`。
+3. **确认有 wget**：没有的话，Debian/Ubuntu 执行 `apt-get update && apt-get install -y wget`；CentOS 执行 `yum install -y wget`。
+4. **安全组 / 防火墙放行入站端口**（到云厂商控制台——阿里云/腾讯云/AWS/Oracle 的「安全组」或「防火墙」里加规则）：
+   - 你安装时填的**起始端口**（单协议就是这一个；多协议是连续的 N 个）；
+   - 选了「订阅」或 Argo 的，还要放行**Nginx 端口**（安装时填/随机给的那个，`sb -n` 的订阅地址里也能看到）；
+   - 协议类型 **TCP 和 UDP 都放行**最省心（Reality/Trojan/WS 走 TCP；Hysteria2、TUIC 走 UDP）。
+5. **系统时间要准**（REALITY 对时间敏感）：`timedatectl` 看 NTP 是否 active，没开就 `timedatectl set-ntp true`。
+
+## 0.2 国外 VPS 保姆级教程（交互安装逐项说明）
+
+> 适用：海外 / 香港 / 新加坡 / 日本等能直连 GitHub 的 VPS。国内 VPS 请直接看 0.3 节（只多一步代理隧道，交互问答完全一样）。
+> 下文假设 VPS 公网 IP 是 `1.2.3.4`、SSH 端口 `22`，请换成你自己的。
+
+### 第 1 步：登录 VPS
+
+在自己电脑的终端（Windows 用 PowerShell 或 Windows Terminal）里执行：
+
+```
+ssh root@1.2.3.4
+```
+
+回车后输入 root 密码（输入时屏幕不显示任何字符，这是正常的，输完直接回车）。SSH 端口不是 22 的加 `-p`，例如：
+
+```
+ssh root@1.2.3.4 -p 50694
+```
+
+首次连接会问 `Are you sure you want to continue connecting (yes/no/[fingerprint])?`，输入 `yes` 回车。登录成功后提示符会变成 `root@xxx:~#` 之类。
+
+### 第 2 步：运行安装脚本
+
+```
+bash <(wget -qO- https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh)
+```
+
+脚本会先自动做一轮检测（系统、架构、依赖、出口 IP），屏幕上滚几行字，不需要操作。随后开始逐项提问，**下面把每一屏都讲清楚**。
+
+### 第 3 步：逐屏交互说明
+
+**（1）语言选择**
+
+```
+Language:
+ 1. English (default)
+ 2. 简体中文
+请选择:
+```
+
+输入 **2** 再回车 → 中文界面。⚠️ **直接回车 = 英文**（默认是 1），很多新手栽在这。
+嫌麻烦可以安装命令末尾加 `-c` 跳过这步（强制中文）。
+
+**（2）主菜单（未安装状态）**
+
+```
+1.  极速安装模式 (所有协议 + 订阅) (sb -l)
+2.  安装 Sing-box + Argo + 订阅 ( 额外依赖: nginx )
+3.  安装 Sing-box + Argo ( 额外依赖: nginx )
+4.  安装 Sing-box + 订阅 ( 额外依赖: nginx )
+5.  安装 Sing-box
+6.  升级内核、安装BBR、DD脚本 (sb -b)
+7.  安装 ArgoX 脚本 (argo + xray) [https://github.com/fscarmen/argox]
+8.  安装 sba 脚本 (argo + sing-box) [https://github.com/fscarmen/sba]
+9.  安装 TCP brutal
+0.  退出
+请选择:
+```
+
+| 选项 | 含义 | 新手建议 |
+| --- | --- | --- |
+| 1 | 一键装全部 13 个协议 + 订阅（还会尝试开 Argo 临时隧道） | ❌ 不推荐：端口一大串、出问题难排查 |
+| 2 | Sing-box + Argo 隧道 + 订阅 | VPS 的 IP/端口被墙、只能靠 Cloudflare 中转时用 |
+| 3 | Sing-box + Argo 隧道（不要订阅） | 同上，且不需要客户端订阅 |
+| **4** | **Sing-box + 订阅（nginx）** | ✅ **推荐**：直连 VPS + 一条订阅地址导入所有客户端 |
+| 5 | 只装 Sing-box，不装订阅 | 只想要一条 `vless://...` 链接、复制走就完事 |
+| 6~9 | 第三方脚本（换内核/BBR、ArgoX、sba、TCP brutal） | ❌ 新手别碰 |
+
+这里输入 **4** 回车（下文按「选 4 + 只装 VLESS + Reality 一个协议」的路线讲）。
+
+**（3）选协议**
+
+```
+多选需要安装的协议(比如 hgbd)，输入顺序决定端口分配，订阅节点按端口升序排列:
+  a. all (默认)
+ b. XTLS + reality
+ c. hysteria2
+ d. tuic
+ e. ShadowTLS
+ f. shadowsocks
+ g. trojan
+ h. vmess + ws
+ i. vless + ws + tls
+ j. H2 + reality
+ k. gRPC + reality
+ l. AnyTLS
+ m. naive
+ n. Snell v6
+请选择:
+```
+
+- 输入字母组合（如 `b`、`bg`、`bc`）；**输入顺序决定端口顺序**：先 b 后 g → b 用起始端口，g 用下一个。
+- ⚠️ **直接回车 = a = 装全部 13 个协议**，新手千万别回车。
+- 新手推荐 **`b`**（VLESS + Reality：抗封锁最好、不用域名、全平台客户端都支持）。
+- 想加个 Hysteria2（UDP，速度快但部分宽带会限制 UDP）就输 `bc`。
+
+**（4）起始端口**
+
+```
+ 1 . XTLS + reality
+请输入开始的端口号。必须是 100 - 65520，需要连续1个空闲的端口 (默认为: 8881):
+```
+
+- 直接回车 = 8881。
+- 从起始端口起、连续的 N 个端口（N = 你选的协议数）都要空闲；被占用会红字提示「正在使用中的端口」，换一个即可。
+- 记住这个端口，安全组要放行。
+
+**（5）Nginx 端口**（只有选 2/3/4 或带订阅/Argo 时才会问）
+
+```
+请输入 nginx 端口号，必须是 100 - 65520 (默认为: 43127):
+```
+
+脚本会随机算一个空闲端口作默认值，**直接回车**即可（想固定就输一个 100-65520 的端口）。这个端口也要在安全组放行（订阅地址里就是它）。
+
+**（6）服务器地址**
+
+```
+请输入服务器地址（IP 或域名）(默认为: 1.2.3.4):
+```
+
+- 默认值 = 脚本探测到的本机公网 IP。**没走代理的话直接回车**。
+- 也可以填域名（DDNS；NAT 小鸡公网 IP 天天变时用域名）。
+- 如果这台机器挂了代理、或出口 IP 和真实 IP 不一致（见 0.3 节），**必须手动输入真实公网 IP**，否则节点地址就是错的。
+
+**（7）REALITY 私钥**（选了 b / j / k 才会问）
+
+```
+请输入 reality 的密钥(privateKey)，跳过则随机生成:
+```
+
+**直接回车** = 随机生成（推荐）。要固定就粘贴 43 位 base64url 私钥。
+
+**（8）Hysteria2 子选项**（选了 c 才会问）
+
+先提示「Hysteria2 Realm 与端口跳跃不能同时使用（二选一）……」，然后：
+
+```
+Hysteria2 Realm 适用于回国或者没有公网入口的机器；
+有公网入口时不建议使用。是否启用？[y/N] (默认为 N):
+```
+
+- **直接回车 = N**（有公网 IP 的 VPS 不要开 Realm）。
+- 回车后问端口跳跃：
+
+```
+请输入端口范围，例如 50000:51000，如要禁用请留空:
+```
+
+**留空回车 = 禁用**（新手推荐）。想开就填 `50000:51000` 这种（范围在 10000-65535 内、不能和别的服务冲突），并且安全组要对这一整段放行 UDP。
+
+**（9）WebSocket 系列选项**（选了 h / i 才有）
+
+- 选了 Argo（菜单 2 / 3）时会问：
+
+```
+请输入 Argo 域名 (如果没有，可以跳过以使用 Argo 临时域名):
+```
+
+  **直接回车 = Cloudflare 临时隧道**（`trycloudflare.com`，每次重启域名会变）；有固定域名就填域名，接着粘贴 Cloudflare 给的 Token / Json / API 值。
+
+- 没选 Argo 时会问 `请输入 VMESS 域名:` / `请输入 VLESS 域名:`（把你自己域名解析到这台 VPS），然后让你选优选 CDN：
+
+```
+ 1. openai.com
+ 2. staticdelivery.nexusmods.com
+ 3. www.shopify.com
+ ...
+请选择或者填入优选地址（域名 / IPv4 / [IPv6]，可选 :端口），默认为 openai.com:
+```
+
+  输序号，或直接回车用默认 `openai.com`。
+
+**（10）UUID**
+
+```
+请输入 UUID (默认为: 6f8e2c1a-0b3d-4f5e-9a7b-2c4d6e8f0a1b):
+```
+
+**直接回车** 用随机 UUID（推荐）；装完忘了也没事，`sb -n` 随时看。自己填的话必须是 36 位标准 UUID（8-4-4-4-12 十六进制）。
+
+**（11）节点名称**
+
+```
+请输入节点名称 (默认为: 🇺🇸 hostname):
+```
+
+**直接回车** 用默认（旗帜 emoji + 主机名）；想改名就输，支持 emoji。
+
+**（12）自动安装阶段（不用操作）**
+
+接下来脚本自动跑，屏幕会依次出现：
+
+- 绿色 `[auto-opt] Reality SNI: xxx` —— 本仓库增强版自动选中的 REALITY 伪装域名（海外机一般是 `addons.mozilla.org`）；
+- `下载 Sing-box 中，请稍等 ...` → 校验配置 → 启动服务；
+- `Sing-box 开启 成功`（选了 Argo 还会有 `Argo 开启 成功`）；
+- 最后把**节点链接（vless://…）、订阅地址、二维码**全部打印出来。
+
+把 `vless://...` 整行或订阅地址复制走即可。这些内容同时保存在 `/etc/sing-box/list`，订阅文件在 `/etc/sing-box/subscribe/`。
+
+### 第 4 步：装完以后——`sb` 菜单
+
+以后 SSH 登录后敲 `sb` 回车，进入主菜单（已安装状态）：
+
+```
+1 .  查看节点信息 (sb -n)
+2 .  关闭 Sing-box (sb -s)        ← 当前是开启就显示"关闭"，反之显示"开启"
+3 .  关闭 Argo (sb -a)
+4 .  更换 Argo 隧道 (sb -t)
+5 .  修改节点配置 (sb -d)
+6 .  同步 Sing-box 和 Argo 至最新版本 (sb -v)
+7 .  升级内核、安装BBR、DD脚本 (sb -b)
+8 .  增加 / 删除协议 (sb -r)
+9 .  卸载 (sb -u)
+10.  安装 ArgoX 脚本 (argo + xray) [https://github.com/fscarmen/argox]
+11.  安装 sba 脚本 (argo + sing-box) [https://github.com/fscarmen/sba]
+12.  安装 TCP brutal
+0 .  退出
+请选择:
+```
+
+| 选项 | 干嘛的 |
+| --- | --- |
+| 1 / `sb -n` | 重新打印全部节点链接、订阅地址、二维码（忘了复制就回来找它） |
+| 2 / `sb -s` | 启停 Sing-box 服务 |
+| 3 / `sb -a` | 启停 Argo 隧道服务 |
+| 4 / `sb -t` | 换 Argo 隧道（域名 / Token / Json） |
+| 5 / `sb -d` | 改配置：优选域名、**Reality SNI**、监听端口、Nginx 端口、节点名称、UUID、服务器地址、客户端指纹、动态订阅、WARP 账户、自定义路由等 |
+| 6 / `sb -v` | 把 sing-box / cloudflared 升到最新版 |
+| 8 / `sb -r` | 给已有安装加协议 / 删协议（不用重装） |
+| 9 / `sb -u` | 卸载干净 |
+
+### 第 5 步：把节点导入客户端
+
+- **订阅（推荐）**：V2rayN / Clash Verge Rev / 小火箭 Shadowrocket / Throne / sing-box 官方客户端 → 「新建订阅」→ 粘贴 `sb -n` 里的订阅地址 → 更新订阅。
+- **单链接**：复制整行 `vless://...` → 客户端「从剪贴板导入」；手机可直接扫终端里打印的二维码。
+- 选中节点 → 做一次连通性测试 → 能通就收工。
+
+### 第 6 步：装完自检（可选）
+
+看服务状态：
+
+```
+systemctl status sing-box --no-pager
+```
+
+出现 `Active: active (running)` 即正常。看端口有没有在监听：
+
+```
+ss -lntup | grep sing-box
+```
+
+（端口换成你装的）能看到监听就说明服务正常、本机防火墙也没拦；**本机在听但客户端连不上，九成是云厂商安全组没放行**。
+
+在 VPS 上看外网通不通：
+
+```
+curl -I --max-time 8 https://www.gstatic.com/generate_204
+```
+
+返回 `HTTP/2 204` 说明 VPS 出网正常（节点最终好不好用以客户端实测为准）。
+
+## 0.3 国内 VPS 保姆级教程（GitHub 直连不通时的做法）
+
+国内机房（如阿里云北京、腾讯云等）的 VPS 往往**连不上 GitHub raw（raw.githubusercontent.com）**：直接跑安装命令会卡在 `Connecting to raw.githubusercontent.com` 或超时；而且脚本内部还要从 GitHub 下载 sing-box 二进制、jq、订阅模板等，光把脚本本身弄进去还不够。
+
+**思路**：在你自己的电脑上开代理（Clash Verge / v2rayN 等），用 SSH 的**反向隧道**把电脑的代理端口"借"给 VPS，让 VPS 在安装的这几分钟里借你的代理下载；装完之后节点服务独立运行，不再依赖这个代理。
+
+> 以下假设：VPS IP `47.95.158.215`、SSH 端口 `50694`、你电脑上的代理混合端口 `127.0.0.1:7897`（Clash Verge 默认）。请换成你自己的实际值。
+
+### 第 1 步：电脑上开好代理
+
+Clash Verge 打开（至少确认它的混合端口在监听，默认 7897；v2rayN 默认 10808 之类）。先确认本机浏览器能正常走代理上网。
+
+### 第 2 步：带着反向隧道 SSH 登录 VPS
+
+在**你自己电脑**的 PowerShell 里执行（是你电脑，不是 VPS）：
+
+```
+ssh -R 17897:127.0.0.1:7897 root@47.95.158.215 -p 50694
+```
+
+- `-R 17897:127.0.0.1:7897` 的意思：在 VPS 上开一个 `127.0.0.1:17897` 端口，转发到**你电脑**的 `127.0.0.1:7897`（即你的代理）。`17897` 只是 VPS 上一个随便挑的本地端口，不冲突即可。
+- 登录成功后**这个 SSH 窗口别关**（关了隧道就断）。
+
+### 第 3 步：在 VPS 里导出代理环境变量
+
+在刚才登录进去的那个 VPS 终端里逐条执行：
+
+```
+export http_proxy=http://127.0.0.1:17897
+```
+
+```
+export https_proxy=http://127.0.0.1:17897
+```
+
+```
+export all_proxy=socks5h://127.0.0.1:17897
+```
+
+验证隧道通没通（在 VPS 里执行）：
+
+```
+curl -sI --max-time 10 https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh | head -1
+```
+
+返回 `HTTP/1.1 200 OK` 就说明 VPS 已经通过你的电脑走代理了。⚠️ 这三个 `export` 只对**当前这个 SSH 窗口**有效，断开重登要重新 export。
+
+### 第 4 步：下载配置文件，填好真实 IP（关键！）
+
+```
+wget -O config.conf https://raw.githubusercontent.com/ddww10077/sing-box/main/config.conf
+```
+
+```
+vim config.conf
+```
+
+（不熟 vim：`apt-get install -y nano && nano config.conf`，改完 `Ctrl+O` 回车保存、`Ctrl+X` 退出）
+
+**新手只改这三行**：
+
+- `LANGUAGE='c'` —— 中文安装
+- `CHOOSE_PROTOCOLS='b'` —— 只装 VLESS + Reality（想交互选择就留空）
+- `SERVER_IP='47.95.158.215'` —— **必改！** 填这台 VPS 的真实公网 IP
+
+**为什么 SERVER_IP 必须手填**：你挂着 `http_proxy`，脚本自动探测公网 IP 时走的是代理出口，探测到的是**代理的出口 IP（比如香港）**，不是 VPS 的 IP——之前踩过这个坑。本仓库增强版会直接拦住：没显式给 SERVER_IP 时红字报错退出（原版则会把错误 IP 默默写进节点，节点全废）。
+
+`REALITY_SNI` 留空即可（自动探测，国内机会自动选到 `www.apple.com` 或 `www.taobao.com`）。
+`PORT_NGINX` 留空 = 自动挑空闲端口（想固定可填一个 100-65520 的）。
+
+### 第 5 步：执行安装
+
+```
+bash <(wget -qO- https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh) -f config.conf
+```
+
+- 带了 `-f config.conf` 所以**全程不提问**，直接开装。
+- 也可以不带 `-f` 走交互（跟 0.2 节一样按提示敲），只是**「请输入服务器地址」那一步必须手输 `47.95.158.215`**，千万别回车用默认值。
+- 期间会看到绿色 `[auto-opt] Reality SNI: www.apple.com`（或 `www.taobao.com`）——这就是自动选中的伪装域名。
+- 装完屏幕会打印节点链接 / 订阅地址；忘了就 `sb -n`。
+
+### 第 6 步：收尾
+
+- 装完后关隧道、关 SSH 窗口都**不影响**已装好的 Sing-box（它是 systemd 守护的服务）。
+- 但在国内机上以后敲 `sb` / `sb -n` / `sb -d` 时，`sb` 仍会去 GitHub raw 拉脚本 → 不通 → 还是需要「隧道 + export」。**偷懒办法（推荐）**：趁隧道还通，把脚本在本地存一份：
+
+```
+wget -O /root/sing-box.sh https://raw.githubusercontent.com/ddww10077/sing-box/main/sing-box.sh
+```
+
+  以后用 `bash /root/sing-box.sh -n` 看节点、`bash /root/sing-box.sh -d` 改配置，效果和 `sb -n` / `sb -d` 一样，**完全不走网络拉脚本**。
+
+### 国内机容易踩的坑（本仓库增强版已处理，了解即可）
+
+| 坑 | 现象 | 谁解决了它 |
+| --- | --- | --- |
+| SNI 写死 `addons.mozilla.org`（Fastly，国内不通） | 节点看着装好了，客户端一直转圈；日志里没有任何 REALITY 认证成功记录 | 增强版自动挑 SNI → `www.apple.com` / `www.taobao.com` |
+| geosite-openai 是 remote 规则集 | sing-box 服务反复崩溃重启，`journalctl -u sing-box` 里 `FATAL ... i/o timeout` | 增强版安装时下载成本地 `.srs`，失败就不挂该规则集 |
+| 走代理装 → 自动探测 IP 变成代理出口 IP | 节点链接里地址是海外 IP，怎么连都不通 | 增强版强制手填 SERVER_IP，没填直接报错 |
+| 版本探测 3 秒超时 | 「下载最新版本失败」脚本退出 | 超时放宽到 15 秒 |
+| `sb -d` 等管理命令先跑 CDN 探测 | 断网/被墙时卡半天甚至死掉 | 管理类命令跳过 CDN 探测 |
+
+## 0.4 注意事项
+
+### 端口与网络
+- **安全组 / 防火墙**：云厂商控制台的「安全组 / 防火墙」（入方向）必须放行你装的端口 + Nginx 端口（若启用订阅 / Argo）。协议 TCP/UDP 都放行最省心。VPS 系统自带的 ufw / firewalld，脚本会自动放行，一般不用手管。
+- **端口占用**：从起始端口起的连续 N 个端口（N = 选的协议数）都要空闲，脚本会检测并提示「正在使用中的端口」。
+- 选了 **Hysteria2 端口跳跃** 的话，跳跃范围整段 UDP 都要在安全组放行。
+- 别和其他代理脚本 / 服务共用端口；也别装过旧版脚本的机器上反复叠装——卸载用 `sb -u`。
+
+### 关于 REALITY SNI（本仓库增强重点）
+- 安装时自动按顺序探测 `addons.mozilla.org → www.apple.com → www.taobao.com → www.qq.com → www.microsoft.com`，取第一个 **TLS1.3 + X25519** 握手成功的；全部失败兜底 `www.taobao.com`。安装日志里的 `[auto-opt] Reality SNI: xxx` 就是结果。
+- 想手动指定：config.conf 里写 `REALITY_SNI='www.taobao.com'`（或 `export REALITY_SNI=域名` 后再跑脚本）。
+- **不要用 `www.bing.com` / `www.baidu.com` 当 SNI**：bing 在国内解析到 202.89.233.100/101，只支持 TLS1.2；百度同理——REALITY 只认 TLS1.3。
+- 装完想换 SNI：`sb -d` → 选「Reality SNI」项。若你手工改 `/etc/sing-box/conf/*reality_inbounds.json`，记得同步 `/etc/sing-box/list` 与 `/etc/sing-box/subscribe/` 下的文件，再 `systemctl restart sing-box`。
+- 海外机自动会选 `addons.mozilla.org`（首选）；如果你这台连它也抽风，用 `sb -d` 或 `REALITY_SNI` 换成 `www.apple.com`。
+
+### 关于 geosite-openai 与 TUN
+- 增强版安装时把 `geosite-openai.srs` 下到 `/etc/sing-box/geosite-openai.srs` 并校验文件头 `SRS`，配置里用 `"type":"local"` 本地规则集。
+- 下载失败、或系统不支持 TUN：自动跳过该规则集（再也不会出现「启动时拉 remote rule_set 失败 → FATAL 崩溃循环」）。
+- 想手动补：把 `geosite-openai.srs` 放到 `/etc/sing-box/geosite-openai.srs` 并在 route 配置里用 local 路径（或重装一遍）。
+- OpenVZ 等不支持 TUN 的机器脚本会自动识别，不存在 TUN 相关问题。
+
+### 关于代理安装（国内机重点）
+- 走 `http_proxy / https_proxy / all_proxy` 安装时**必须**显式 `SERVER_IP`，否则新脚本直接报错（见 0.3 第 4 步）。
+- 隧道窗口 / 代理 export 关了不影响已装好的服务，只影响之后敲 `sb`（重新 export 即可，或用 0.3 的本地脚本法）。
+- 不需要给 VPS 配全局代理，`export` 只作用于当前 shell。
+
+### 关于仓库自动打补丁（GitHub Actions）
+- 本仓库的 `sing-box.sh` 是 `tools/patch_singbox.py` + `tools/patch_shortcut_url.py` 在 GitHub Actions 里打好补丁后由机器人提交回来的（提交记录里 `github-actions[bot]` 那条）。`opt_status.json` 记录最近一次打补丁的结果（各补丁是否命中、打完的 SHA256、字节数）。
+- **什么时候要手动补跑**：你点了 GitHub 的 **Sync fork** 同步上游后，上游会覆盖 `sing-box.sh` 成未打补丁的原版 → 去仓库 **Actions → auto-opt sing-box.sh → Run workflow（Branch 选 main）**，十几秒后机器人自动重新打补丁并提交回来（README 的同步同理：Actions → readme-sync → Run workflow）。
+- 如果上游大改导致补丁锚点对不上：workflow 会**报错失败且不改动任何文件**（fail-safe，不会把脚本弄坏），等 `tools/` 里的补丁脚本更新即可。
+- 不要去 Re-run 历史里失败的那几条旧记录（它们跑在旧 commit 上，重跑还是失败）。
+
+### 日常运维
+- 看状态：`systemctl status sing-box --no-pager`；看日志：`journalctl -u sing-box -n 50 --no-pager`。
+- **临时开 trace 日志查 REALITY**：编辑 `/etc/sing-box/conf/00_log.json`，`"level":"trace"` 并加 `"output":"/etc/sing-box/logs/box.log"` → `systemctl restart sing-box` → `grep -E "REALITY|Authentication" /etc/sing-box/logs/box.log` → 查完记得改回 `"level":"error"` 并清空日志（`: > /etc/sing-box/logs/box.log`），trace 日志非常占磁盘。
+- 升级：`sb -v`；改配置：`sb -d`；加协议：`sb -r`；卸载：`sb -u`。
+- 备份：`/etc/sing-box/` 目录就是全部配置 + 节点链接（可 `tar czf` 备份）。
+- 时间：REALITY 对时间敏感，`timedatectl` 确认 NTP 已同步。
+
+## 0.5 常见问题 FAQ
+
+| 现象 | 原因 / 解决 |
+| --- | --- |
+| `wget: command not found` | 先装 wget：`apt-get update && apt-get install -y wget`（CentOS 用 yum） |
+| 安装命令卡在 `Connecting to raw.githubusercontent.com` | 国内机直连 GitHub raw 不通 → 走 0.3 节（SSH -R 隧道 + export 代理） |
+| 红字 `[auto-opt] 检测到 http_proxy/https_proxy/all_proxy 环境变量…` | 代理环境安装但没给 SERVER_IP：去 config.conf 填 `SERVER_IP='真实IP'`，或交互安装时手输真实 IP |
+| `Sing-box 开启 失败` / 服务反复重启 | `journalctl -u sing-box -n 80 --no-pager` 看报错；最常见的是网络拉取失败，增强版已修掉 geosite-openai remote 那条 |
+| 节点装好了，客户端测速一直转圈 | 依次查：① 云安全组放行没有 ② 客户端与服务器时间差 ③ `journalctl` 里有没有 REALITY 记录 ④ 用 `sb -d` 换个 SNI 试 |
+| `sb: command not found` | 没装完或装失败；重跑安装脚本，装好会 `ln -sf /etc/sing-box/sb.sh /usr/bin/sb` |
+| `sb -n` / `sb -d` 卡住不动 | `sb` 每次都去 GitHub raw 拉脚本，国内机 raw 不通就这样 → 用 0.3 的本地脚本法：`bash /root/sing-box.sh -n` |
+| 忘了订阅地址 / UUID | `sb -n`；或直接看 `/etc/sing-box/list` |
+| 用 `sb -d` 改了端口后连不上 | 安全组也要同步放行新端口（改端口会热加载配置，不用重启） |
+| 想推倒重来 | `sb -u` 卸载干净，再跑安装脚本 |
+
+<!-- ddww10077-enhance:end -->
+
 * * *
 
 # 目录
 
+- [0.本仓库增强说明（ddww10077 fork 版）](README.md#0本仓库增强说明ddww10077-fork-版)
+  - [0.1 安装脚本（ddww10077 版）](README.md#01-安装脚本ddww10077-版)
+  - [0.2 国外 VPS 保姆级教程（交互安装逐项说明）](README.md#02-国外-vps-保姆级教程交互安装逐项说明)
+  - [0.3 国内 VPS 保姆级教程（GitHub 直连不通时的做法）](README.md#03-国内-vps-保姆级教程github-直连不通时的做法)
+  - [0.4 注意事项](README.md#04-注意事项)
+  - [0.5 常见问题 FAQ](README.md#05-常见问题-faq)
 - [1.更新信息](README.md#1更新信息)
 - [2.项目特点](README.md#2项目特点)
 - [3.Sing-box for VPS 运行脚本](README.md#3sing-box-for-vps-运行脚本)
