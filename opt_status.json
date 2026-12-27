@@ -33,7 +33,8 @@
       "ok": true
     }
   ],
-  "new_sha256_16": "fe89cc21b151003b",
-  "new_size": 388944,
-  "new_lines": 8338
+  "new_sha256_16": "c0f2f2a047d4de7a",
+  "new_size": 388946,
+  "new_lines": 8338,
+  "repaired": "comment-prefix"
 }
