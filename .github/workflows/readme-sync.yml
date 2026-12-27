@@ -1,0 +1,45 @@
+name: readme-sync
+
+# 把 tools/readme_enhance/part*.md 合并进 README.md，并把 sb 快捷命令地址改成本 fork。
+# 触发方式：push 修改 tools/readme_enhance/**、tools/apply_readme.py、tools/patch_shortcut_url.py 或本文件；
+# 或在 Actions 页手动 Run workflow（例如 Sync fork 把 README / sing-box.sh 覆盖回原版之后）。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/readme_enhance/**'
+      - 'tools/apply_readme.py'
+      - 'tools/patch_shortcut_url.py'
+      - '.github/workflows/readme-sync.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply README enhancement
+        run: python3 tools/apply_readme.py
+
+      - name: Patch sb shortcut URL to this fork
+        run: python3 tools/patch_shortcut_url.py
+
+      - name: Bash syntax check
+        run: bash -n sing-box.sh
+
+      - name: Commit changes
+        run: |
+          if git diff --quiet; then
+            echo "无变化，跳过提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md sing-box.sh
+          git commit -m "docs(readme): 增强版说明 + 安装脚本 + 国内外 VPS 保姆级教程 + 注意事项；sb 快捷命令指向本 fork"
+          git push
