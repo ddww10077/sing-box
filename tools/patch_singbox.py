@@ -10,6 +10,7 @@
 4. check_cdn 降频：-D / -N / -S / -A / -V 等管理命令不再跑 CDN 探测（避免断网时卡死）。
 5. 代理环境守卫：检测到 http(s)_proxy / all_proxy 且未显式给 SERVER_IP 时报错，
    避免把代理出口 IP 写进节点地址。
+（第 6 处「sb 快捷命令指向本 fork」由同目录 patch_shortcut_url.py 负责）
 
 运行：python3 tools/patch_singbox.py
 成功返回 0 并写 opt_status.json；任一处未唯一命中则返回 1 且不改动 sing-box.sh。
@@ -99,7 +100,7 @@ NEW_R3 = r"""  # [auto-opt] geosite-openai：安装时下载到本地（校验 S
         ]'
 """
 
-NEW_R5 = r"""[auto-opt] 管理类命令（-D 改配置 / -N 看链接 / -S -A 启停 / -V 版本）不跑 CDN 探测，避免断网环境或误操作时卡住
+NEW_R5 = r"""# [auto-opt] 管理类命令（-D 改配置 / -N 看链接 / -S -A 启停 / -V 版本）不跑 CDN 探测，避免断网环境或误操作时卡住
 if [ "$IS_UNINSTALL" != 'is_uninstall' ]; then
   case " ${*^^} " in
     *" -D "*|*" -N "*|*" -S "*|*" -A "*|*" -V "*) : ;;
@@ -149,7 +150,25 @@ def main():
         src = f.read()
 
     if MARKER in src:
-        print("sing-box.sh 已打过 [auto-opt] 补丁，跳过")
+        # 自愈：早期版本打出的 R5 漏了注释符 "# "（bash 会尝试执行一行 [auto-opt] 命令），这里顺手修掉
+        fixed = src.replace("\n[auto-opt] 管理类命令", "\n# [auto-opt] 管理类命令")
+        if fixed != src:
+            with open(TARGET, "w", encoding="utf-8", newline="\n") as f:
+                f.write(fixed)
+            out = fixed.encode("utf-8")
+            if os.path.exists(STATUS):
+                with open(STATUS, encoding="utf-8") as f:
+                    status = json.load(f)
+                status["repaired"] = "comment-prefix"
+                status["new_sha256_16"] = hashlib.sha256(out).hexdigest()[:16]
+                status["new_size"] = len(out)
+                status["new_lines"] = fixed.count("\n")
+                with open(STATUS, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(status, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+            print("repaired: comment prefix; new sha256_16", hashlib.sha256(out).hexdigest()[:16])
+        else:
+            print("sing-box.sh 已打过 [auto-opt] 补丁，跳过")
         return 0
 
     new = src
