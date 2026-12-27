@@ -1,0 +1,40 @@
+name: auto-opt sing-box.sh
+
+# 给 sing-box.sh 打「环境自适应」补丁。
+# 触发方式：push 修改 tools/patch_singbox.py / 本文件，或在 Actions 页手动 Run workflow。
+# 行为：python3 tools/patch_singbox.py → bash -n 语法校验 → 提交回 main（用 GITHUB_TOKEN 推送不会再触发本工作流）。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/patch_singbox.py'
+      - '.github/workflows/auto-opt.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply adaptive patches
+        run: python3 tools/patch_singbox.py
+
+      - name: Bash syntax check
+        run: bash -n sing-box.sh
+
+      - name: Commit patched script
+        run: |
+          if git diff --quiet -- sing-box.sh; then
+            echo "sing-box.sh 无变化，跳过提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sing-box.sh opt_status.json
+          git commit -m "chore(auto-opt): sing-box.sh 环境自适应优化（SNI 自动挑选 / geosite 本地化 / 超时 / check_cdn 降频 / 代理守卫）"
+          git push
