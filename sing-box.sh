@@ -17,6 +17,24 @@ MAX_PORT=65520
 MIN_HOPPING_PORT=10000
 MAX_HOPPING_PORT=65535
 TLS_SERVER_DEFAULT=addons.mozilla.org
+# [auto-opt] REALITY SNI 自动挑选：按序探测候选域名，第一个完成 TLS1.3 + X25519 握手的胜出，
+# 海外机保持 addons.mozilla.org / www.apple.com 等境外大站，国内机自动落到 www.taobao.com / www.qq.com；
+# 也可在 config.conf 写 REALITY_SNI='域名'（或 export REALITY_SNI=域名）手动指定（手动指定时跳过探测）。
+REALITY_SNI_CANDIDATES='addons.mozilla.org www.apple.com www.taobao.com www.qq.com www.microsoft.com'
+REALITY_SNI_FALLBACK='www.taobao.com'
+reality_sni_probe() {
+  local D="$1"
+  [ -n "$D" ] || return 1
+  timeout 4 openssl s_client -connect "${D}:443" -servername "$D" -tls1_3 -groups X25519 </dev/null 2>&1 | grep -q 'TLSv1.3'
+}
+reality_sni_pick() {
+  local D
+  if [ -n "${REALITY_SNI:-}" ]; then echo "$REALITY_SNI"; return 0; fi
+  for D in $REALITY_SNI_CANDIDATES; do
+    if reality_sni_probe "$D"; then echo "$D"; return 0; fi
+  done
+  echo "$REALITY_SNI_FALLBACK"
+}
 PROTOCOL_LIST=("XTLS + reality" "hysteria2" "tuic" "ShadowTLS" "shadowsocks" "trojan" "vmess + ws" "vless + ws + tls" "H2 + reality" "gRPC + reality" "AnyTLS" "naive" "Snell v6")
 NODE_TAG=("xtls-reality" "hysteria2" "tuic" "ShadowTLS" "shadowsocks" "trojan" "vmess-ws" "vless-ws-tls" "h2-reality" "grpc-reality" "anytls" "naive" "snell-v6")
 CONSECUTIVE_PORTS=${#PROTOCOL_LIST[@]}
@@ -2839,7 +2857,7 @@ get_latest_version() {
 
   # 强制版本优先，命中则直接返回
   if [ -n "$FORCE_URL" ]; then
-    RESULT_VERSION=$(wget --no-check-certificate --tries=2 --timeout=3 -qO- "${GH_PROXY}${FORCE_URL}" 2>&1 | sed 's/^[vV]//g; s/\r//g')
+    RESULT_VERSION=$(wget --no-check-certificate --tries=2 --timeout=15 -qO- "${GH_PROXY}${FORCE_URL}" 2>&1 | sed 's/^[vV]//g; s/\r//g')
     if grep -q '.' <<< "$RESULT_VERSION"; then
       echo "$RESULT_VERSION"
       return 0
@@ -2848,11 +2866,11 @@ get_latest_version() {
   fi
 
   # 源 1：releases.atom（含预发布版），不绑定 v 前缀以兼容 cloudflared 的日期 tag；排序交给 sort -V。
-  RESULT_VERSION=$(wget --no-check-certificate --tries=2 --timeout=3 -qO- "${GH_PROXY}https://github.com/${REPO}/releases.atom" 2>&1 | awk -F 'releases/tag/' '
+  RESULT_VERSION=$(wget --no-check-certificate --tries=2 --timeout=15 -qO- "${GH_PROXY}https://github.com/${REPO}/releases.atom" 2>&1 | awk -F 'releases/tag/' '
     { for (i = 2; i <= NF; i++) { split($i, p, "\""); v = p[1]; sub(/^[vV]/, "", v); if (v ~ /^[0-9]/ && v !~ /[^0-9A-Za-z.+_-]/) print v } }' | sort -Vr | sed -n '1p')
 
   # 源 2：GitHub API 兜底。以 "tag_name": " 为分隔符切分，同样兼容无 v 前缀的日期版本
-  [ -z "$RESULT_VERSION" ] && RESULT_VERSION=$(wget --no-check-certificate --tries=2 --timeout=3 -qO- "${GH_PROXY}https://api.github.com/repos/${REPO}/releases" 2>&1 | awk -F '"tag_name": *"' '
+  [ -z "$RESULT_VERSION" ] && RESULT_VERSION=$(wget --no-check-certificate --tries=2 --timeout=15 -qO- "${GH_PROXY}https://api.github.com/repos/${REPO}/releases" 2>&1 | awk -F '"tag_name": *"' '
     { for (i = 2; i <= NF; i++) { split($i, p, "\""); v = p[1]; sub(/^[vV]/, "", v); if (v ~ /^[0-9]/ && v !~ /[^0-9A-Za-z.+_-]/) print v } }' | sort -Vr | sed -n '1p')
 
   echo "$RESULT_VERSION"
@@ -3410,6 +3428,7 @@ change_independent_port() {
 
 # 定义 Sing-box 变量
 sing-box_variables() {
+  local SERVER_IP_BEFORE="${SERVER_IP:-}"
   STEP_NUM=0
   # 预先用全选协议计算最大总步骤数，用于协议选择提示时显示 (1/?)
   local SAVED_PROTOCOLS=("${INSTALL_PROTOCOLS[@]}")
@@ -3509,6 +3528,12 @@ sing-box_variables() {
   fi
   SERVER_IP=${SERVER_IP:-"$SERVER_IP_DEFAULT"} && WS_SERVER_IP_SHOW=$SERVER_IP
   [ -z "$SERVER_IP" ] && error " $(text 47) "
+
+  # [auto-opt] 走代理安装（http_proxy/https_proxy/all_proxy）时，自动探测到的 IP 是代理出口 IP，
+  # 必须显式给 SERVER_IP，否则生成的节点地址是错的
+  if [ -z "$SERVER_IP_BEFORE" ] && [ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ] && [ "$SERVER_IP" = "$SERVER_IP_DEFAULT" ]; then
+    error "\n [auto-opt] 检测到 http_proxy/https_proxy/all_proxy 环境变量：当前自动探测到的是代理出口 IP，不能当节点地址。\n 请在 config.conf 填写 SERVER_IP='你的VPS公网IP'（或加参数 --SERVER_IP）后重试。\n"
+  fi
 
   # 根据 IPv4 和 IPv6 的网络状态，使不同的 DNS 策略
   command -v ping >/dev/null 2>&1 && for i in {1..3}; do
@@ -5103,13 +5128,24 @@ EOF
   # 生成 route 配置。OpenAI 分流依赖 warp-ep 出站，仅在支持 TUN 时添加
   # geosite-openai 规则集与分流规则；无 TUN 时保留通用 sniff / resolve 规则即可
   local OPENAI_RULE_SET OPENAI_RULES
+  # [auto-opt] geosite-openai：安装时下载到本地（校验 SRS 文件头），下载失败或无 TUN 时跳过该规则集，
+  # 避免 sing-box 启动时拉 remote rule_set 失败导致 FATAL crash loop
+  local IS_TUN_OPENAI=''
   if [ "$IS_TUN" = 'is_tun' ]; then
+    wget --no-check-certificate -qO ${WORK_DIR}/geosite-openai.srs --timeout=15 --tries=2 "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs" 2>/dev/null
+    if [ "$(head -c 3 ${WORK_DIR}/geosite-openai.srs 2>/dev/null)" = 'SRS' ]; then
+      IS_TUN_OPENAI='ok'
+    else
+      rm -f ${WORK_DIR}/geosite-openai.srs
+    fi
+  fi
+  if [ "$IS_TUN" = 'is_tun' ] && [ "$IS_TUN_OPENAI" = 'ok' ]; then
     OPENAI_RULE_SET='[
             {
                 "tag":"geosite-openai",
-                "type":"remote",
+                "type":"local",
                 "format":"binary",
-                "url":"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs"
+                "path":"'"${WORK_DIR}"'/geosite-openai.srs"
             }
         ]'
     OPENAI_RULES=",
@@ -6267,6 +6303,9 @@ install_sing-box() {
   fi
   [ ! -d ${WORK_DIR}/logs ] && mkdir -p ${WORK_DIR}/logs
   [ ! -d ${TEMP_DIR} ] && mkdir -p $TEMP_DIR
+  # [auto-opt] 自动挑选 REALITY SNI（REALITY_SNI 有值时直接使用）
+  TLS_SERVER_DEFAULT=$(reality_sni_pick)
+  info "\n [auto-opt] Reality SNI: ${TLS_SERVER_DEFAULT} \n"
   ssl_certificate $TLS_SERVER_DEFAULT
   hint "\n $(text 2) " && wait
   sing-box_json
@@ -8097,7 +8136,13 @@ menu() {
 
 # 卸载是纯本地操作：跳过 CDN 探测，保证离线 / 弱网下立即进入卸载流程
 # 注：statistics_of_run_times 为运行统计，后台执行不阻塞卸载，必须与守卫分开成行保留
-[ "$IS_UNINSTALL" != 'is_uninstall' ] && check_cdn
+[auto-opt] 管理类命令（-D 改配置 / -N 看链接 / -S -A 启停 / -V 版本）不跑 CDN 探测，避免断网环境或误操作时卡住
+if [ "$IS_UNINSTALL" != 'is_uninstall' ]; then
+  case " ${*^^} " in
+    *" -D "*|*" -N "*|*" -S "*|*" -A "*|*" -V "*) : ;;
+    *) check_cdn ;;
+  esac
+fi
 statistics_of_run_times update sing-box.sh 2>/dev/null
 
 # 传参

@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "generated_at": "2026-12-27T00:11:07Z",
+  "base_sha256_16": "1593b49a3156801d",
+  "patches": [
+    {
+      "id": "1-reality-sni-auto-pick",
+      "ok": true
+    },
+    {
+      "id": "1b-reality-sni-call-site",
+      "ok": true
+    },
+    {
+      "id": "2-geosite-openai-local",
+      "ok": true
+    },
+    {
+      "id": "3-wget-timeout-15",
+      "ok": true,
+      "replaced": 3
+    },
+    {
+      "id": "4-check-cdn-gate",
+      "ok": true
+    },
+    {
+      "id": "5a-server-ip-guard-var",
+      "ok": true
+    },
+    {
+      "id": "5b-server-ip-guard",
+      "ok": true
+    }
+  ],
+  "new_sha256_16": "fe89cc21b151003b",
+  "new_size": 388944,
+  "new_lines": 8338
+}
